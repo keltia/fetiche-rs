@@ -1,97 +1,99 @@
 # Fetiche engine code review
 
-Reviewed on 2026-11-27. This revisits the earlier review of `fetiche-engine`, including startup, storage, tokens,
-source adapters, and actor orchestration. [DESIGN.md](DESIGN.md) covers the pipeline and its recent changes in detail.
+Reviewed on 2026-11-27 against `fetiche-engine` 0.30.0. This revisits the earlier review of startup, storage, tokens,
+source adapters, and actor orchestration. It covers the active Ractor engine. [Pipeline design and HCL schemas](DESIGN.md)
 
 The actor layout, typed HCL configuration, and separation of source, storage, and token responsibilities remain useful.
-Job execution now has bounded queues, supervised tasks, and typed outcomes. The highest-priority remaining issues are
-credential logging, scheduler bookkeeping, and shutdown ownership.
+Job execution uses bounded queues, supervised tasks, and typed outcomes. The main remaining concerns are delivery
+semantics, job ID persistence, and errors that surface only when a job runs.
+
+## Current layout
+
+The crate root explicitly exports the public API. `config.rs` owns the engine schema and defaults. The `engine/`
+directory groups startup, lifecycle, parsing, job operations, catalogs, and token calls. The runner handles actor
+coordination, metrics, and outcome publication. `pipeline.rs` owns stage validation, wiring, cancellation, and joins.
+The source registry, HCL loader, and selectors have separate modules. Provider-specific code lives under
+`sources/adapters/`. [Crate exports](../src/lib.rs), [Engine handle](../src/engine/mod.rs), [Runner](../src/actors/runner.rs),
+[Pipeline](../src/pipeline.rs), [Source registry](../src/sources/registry.rs), [Selectors](../src/sources/selection.rs)
 
 ## Earlier findings revisited
 
 | Topic | Current status |
 | --- | --- |
-| Engine constructors | Resolved. `Engine::new` and `Engine::single` already return `Result<Self>` and delegate to `load`. Their error docs still describe startup failures as panics. [Constructors](../src/engine/startup.rs) |
-| Storage registration | Partly resolved. `Storage::register` returns errors for directory creation and rotation parsing. An existing regular file can pass the existence check, and the directory error loses the original I/O cause. [Storage](../src/storage.rs) |
-| Rotation syntax | Open. The parser still uses signed `i8`, casts before multiplying, and returns the unconsumed suffix. Registration accepts a successful prefix parse. [Storage](../src/storage.rs) |
-| Startup validation | Partly resolved. Startup checks the config version and queue capacity and creates the run directory. Daemon worker counts and timer intervals still lack explicit validation. [Engine startup](../src/engine/startup.rs) |
-| Graceful shutdown | Partly resolved. `Engine::shutdown` exists, and the runner supervises stage completion. Engine-level shutdown still sends stop signals without joining actors or acknowledging a final state sync. [Shutdown](../src/engine/lifecycle.rs), [Runner](../src/actors/runner.rs) |
-| Token registration and tracing | Partly resolved. Token and storage registration already have tracing spans. Token loading still panics on unsupported entries, and some spans and source logs can expose credentials. [Tokens](../src/actors/tokens.rs), [Storage](../src/storage.rs) |
-| Error typing | Partly resolved. Domain errors and typed job outcomes already coexist with `eyre`. Improve context at specific boundaries, especially storage and token I/O, before considering a crate-wide error type. [Errors](../src/error.rs), [Outcomes](../src/job.rs) |
-| Feature gating and CI | Open. Default builds include FlightAware. Both the no-default-features and all-features library checks failed in this review, and CI uses the default feature set. [Cargo features](../Cargo.toml), [CI](../../.github/workflows/rust.yml) |
-| Observability | Partly resolved. Jobs have identifiers and outcomes, and startup has tracing. Scheduler ticks log at info level without queue depth or worker utilization, and the resolved runtime settings have no dedicated startup summary. [Scheduler](../src/actors/scheduler.rs), [Engine startup](../src/engine/startup.rs) |
-| Tests | Improved. Parser and runner regressions now cover capability errors, backpressure, failed outcomes, and cancellation. Startup, public submission, scheduler, and shutdown still lack an end-to-end test. [Parser tests](../src/engine/parse.rs), [Runner tests](../src/actors/runner.rs) |
-| Listing APIs | Resolved. The engine exposes formatted source, token, and storage listings. [Catalog](../src/engine/catalog.rs), [Token methods](../src/engine/tokens.rs) |
-| Documentation | Partly resolved. The README has an actor overview and the pipeline has a design document. The checked-in engine HCL still declares version 2 while the loader requires version 3, and the README attributes the state sync timer to the state actor. The scheduler owns that timer. [README](../README.md), [HCL example](../src/engine.hcl), [Scheduler](../src/actors/scheduler.rs) |
+| Engine constructors | Resolved. `Engine::new` and `Engine::single` delegate to the fallible `load` method, and their docs describe startup errors. [Constructors](../src/engine/startup.rs) |
+| Storage registration | Resolved. Local areas must be directories, and registration preserves the underlying I/O cause with the area name and path. [Storage](../src/storage.rs) |
+| Rotation syntax | Resolved. The parser consumes the complete input, requires a positive interval, and checks multiplication into `u32` seconds. [Storage](../src/storage.rs) |
+| Startup validation | Resolved for engine runtime settings. Startup validates the schema version, worker count, intervals, and channel capacity. The read limit is a nonzero `u32`. The shipped HCL is version 3 and has a schema regression test. [Schema and tests](../src/config.rs), [Startup](../src/engine/startup.rs), [HCL example](../src/engine.hcl) |
+| Scheduler dispatch | Resolved. Dispatch fills available runner slots without awaiting jobs in the mailbox. A watcher releases the dispatched ID when the runner replies or the reply port closes. Queue removal uses job IDs, and tests cover out-of-order completion and control-message responsiveness. [Scheduler](../src/actors/scheduler.rs), [Runner](../src/actors/runner.rs) |
+| Graceful shutdown and workspace ownership | Resolved. Clones share one lifecycle owner. Startup claims a per-workspace marker and rolls back on failure. Shutdown closes admission, drains or cancels jobs, requests an acknowledged state flush, and joins tracked actors. Both submission paths resolve relative stage paths against the workspace. [Startup](../src/engine/startup.rs), [Lifecycle](../src/engine/lifecycle.rs), [Submission](../src/engine/jobs.rs), [Workspace](../src/workspace.rs) |
+| Token registration and tracing | Resolved for the reported paths. Token operations return errors for unknown keys, missing files, malformed data, and read failures. Standalone synchronous helpers return errors. Engine-run ASD uses the token actor. Token values are omitted from the audited authentication traces and token debug output. [Token actor](../src/actors/tokens.rs), [ASD fetch](../src/sources/adapters/asd/fetch.rs), [Token model](../src/sources/adapters/asd/token.rs) |
+| Error typing | Improved. Typed storage, token, parser, scheduler, and outcome errors coexist with `eyre`. The meaningful gaps are at individual boundaries, especially adapter construction and `Store` setup. [Errors](../src/error.rs), [Outcomes](../src/job.rs) |
+| HCL stage validation | Resolved for the reported stages. `Convert` and `Archive` fail during parsing. `Read` requires a nonempty literal string. The parser checks the site's declared capability, and the producer resolves the adapter at execution. [Parser](../src/engine/parse.rs), [Selectors](../src/sources/selection.rs) |
+| Adapter selection | Resolved. Registry lookups and pipeline producers share the selectors. Tests cover Avionix variants and legacy authentication, OpenSky modes, and disabled adapters. [Registry](../src/sources/registry.rs), [Selectors](../src/sources/selection.rs) |
+| Feature gating and CI | Resolved. Default builds include FlightAware. The engine workflow checks all targets and runs tests for default, no-default, and all-feature builds, and builds documentation with all features. [Cargo features](../Cargo.toml), [Engine CI](../../.github/workflows/engine-features.yml) |
+| Observability | Improved. Startup logs effective runtime settings with structured fields. Job IDs and outcomes are available. Per-edge pressure and worker utilization are still missing, and some source counters use adapter-specific tags. [Startup](../src/engine/startup.rs), [Scheduler](../src/actors/scheduler.rs), [Runner](../src/actors/runner.rs) |
+| Tests | Improved. Public API tests cover local jobs, isolated workspaces, startup rollback, shutdown, and token restart persistence. Pipeline tests cover full channels, stage errors and panics, and cancellation. [Lifecycle tests](../tests/lifecycle.rs), [Pipeline tests](../src/pipeline.rs) |
+| Listing APIs | Resolved. The engine exposes formatted source, token, and storage listings. Source and cache URLs are still printed as configured. [Catalog](../src/engine/catalog.rs), [Token methods](../src/engine/tokens.rs) |
+| Documentation | The design and shipped HCL now describe the active schema and execution model. The README and actor README still attribute the periodic state sync timer to the state actor. The scheduler sends sync messages, and the state actor writes the snapshot. The actor README also still describes token storage as a work in progress. [Design](DESIGN.md), [README](../README.md), [Actor README](../src/actors/README.md), [Scheduler](../src/actors/scheduler.rs) |
 
-## Priority findings
+## Remaining findings
 
-### High — Source tracing can expose credentials
+### High — Senhive acknowledges data before the pipeline accepts it
 
-ASD authentication traces the returned token. The Avionix worker traces both authentication fields, and its source
-setup passes credentials in a connection URL. Token storage instrumentation captures the token argument, whose
-debug representation includes the value. Replace these logs with safe fields such as source name and authentication
-result. Skip sensitive arguments in spans and audit debug formatting of source configs and runner messages for
-transitive exposure. [ASD fetch](../src/sources/adapters/asd/fetch.rs), [Avionix worker](../src/sources/adapters/avionix/actors.rs),
-[Avionix setup](../src/sources/adapters/avionix/server.rs), [Token storage](../src/actors/tokens.rs), [Token type](../src/sources/adapters/asd/token.rs)
-
-### High — A long-running job occupies the scheduler mailbox
-
-The tick handler moves one job to the running queue and awaits the runner's reply inside the handler. An indefinite
-stream can keep later submissions and scheduler control messages waiting despite spare factory workers. The runner
-publishes outcomes without sending the scheduler's `Finished` message, leaving completed jobs in its running queue.
-The existing `Finished` handler pops the front entry, and `RemoveById` uses the ID as a deque index. Dispatch without
-awaiting execution in the mailbox handler and use job-ID keyed completion and removal. Test out-of-order completion
-and the responsiveness of scheduler commands while a stream is active.
-[Scheduler](../src/actors/scheduler.rs), [Runner](../src/actors/runner.rs)
-
-### High — Shutdown and workspace resources lack per-engine ownership
-
-The shutdown method and the destructor send stop signals through the same process group. Because `Engine` is cloneable,
-dropping any clone can request stops for the shared actors. Explicit shutdown removes the running marker without
-awaiting in-flight work, actor exits, or a final state write. Startup also creates the marker and starts actors before
-all later initialization steps have succeeded. Give lifecycle ownership to one shared owner, roll back partial startup,
-and stop admission before draining or cancelling jobs and awaiting final state sync.
-
-`submit_job_and_wait` also changes the process-wide working directory across an async wait. Concurrent callers can
-resolve relative paths against another job's workspace, and dropping the waiting future bypasses the explicit restore.
-Resolve stage paths against a job workspace instead. [Engine startup](../src/engine/startup.rs), [Shutdown and sync](../src/engine/lifecycle.rs),
-[Submission and destructor](../src/engine/jobs.rs), [State startup and sync](../src/actors/state.rs)
-
-### Medium — Reject invalid configuration before execution
-
-- Validate daemon worker count and positive tick and sync intervals before starting actors. Log the effective settings
-  with structured fields. Update the checked-in HCL to the current schema and cover it with a configuration test.
-  [Engine startup](../src/engine/startup.rs), [HCL example](../src/engine.hcl)
-- Parse the entire storage rotation string using an unsigned value and checked conversion to seconds. For example,
-  the current parser can accept the `1h` prefix of `1hgarbage`, while signed values either wrap on cast or overflow
-  during multiplication. Define whether zero is allowed. Verify storage locations are directories and retain filesystem
-  error context. Add boundary and failure cases alongside the existing positive tests. [Storage](../src/storage.rs)
-- Return typed errors for unsupported token entries and preserve I/O errors on lookup. Registration currently panics
-  on an unexpected filename, and the synchronous registration wrapper unwraps errors.
-  [Token storage](../src/actors/tokens.rs)
-- Reject unsupported HCL stages before marking a job ready. `Convert` reaches `unimplemented!()`, and `Archive`
-  produces an invalid consumer that the runner rejects later. A numeric `Read` value can deserialize as an HCL
-  expression string. Define whether such expressions are supported before adding a strict path type.
-  [Parser](../src/engine/parse.rs), [Runner](../src/actors/runner.rs)
-
-### Medium — Define Senhive's delivery guarantee
-
-The data feeds acknowledge messages before conversion and before the bounded pipeline send. A conversion error or
-cancellation while waiting for queue capacity can therefore leave a broker-acknowledged delivery absent from the
-output. Decide which event constitutes acceptance. An acknowledgement after channel send covers local enqueue.
-A guarantee through persistence needs a sink acknowledgement and a retry or deduplication policy.
+Both the normal and dead-letter data feeds acknowledge the broker delivery before conversion and before sending
+into the bounded channel. A conversion error or cancellation during a blocked send can leave an acknowledged
+delivery absent from the output. An acknowledgement after a successful send would cover local enqueue. A persistence
+guarantee would also require sink acknowledgement and a retry or deduplication policy.
 [Senhive actor](../src/sources/adapters/senhive/actors.rs), [Prefetch configuration](../src/sources/adapters/senhive/feed.rs)
+
+### Medium — The persisted job ID counter can lag the scheduler
+
+Startup seeds the scheduler from the state snapshot. On the `parse_job` and `submit_job` path, allocation advances
+the scheduler's counter, while submission only updates the scheduler's queue. The separate `create_job` path sends
+`StateMsg::Submit`, which updates the snapshot's recorded ID. A restart can therefore reuse an ID assigned through
+the normal HCL submission path. Existing `Store` output under the same destination and job ID can then receive
+additional data. Persist the allocation high-water mark at a defined boundary and cover a submit, shutdown, and
+restart with the same destination.
+[Parser](../src/engine/parse.rs), [Job operations](../src/engine/jobs.rs), [Scheduler](../src/actors/scheduler.rs),
+[State](../src/actors/state.rs), [Store](../src/consumer/store.rs)
+
+### Medium — Some invalid inputs reach stage execution
+
+Parsing checks stage kinds and the source's declared capability. It does not check adapter availability or all
+provider-specific fields. For example, ASD requires a `get` route and panics on an incompatible configured auth
+variant. Aeroscope also unwraps the `get` route. A supervised stage panic becomes a failed outcome, but a direct
+registry lookup also builds these adapters and can panic in its caller. Return configuration errors from adapter
+construction and report them before scheduling where possible.
+
+`Store::new` logs a failed directory creation and continues. On Windows, where it skips symlink setup, it can
+return a consumer whose destination is missing. Propagate the original I/O cause at construction so the parser can
+reject the job. [Parser](../src/engine/parse.rs), [ASD setup](../src/sources/adapters/asd/mod.rs),
+[Aeroscope setup](../src/sources/adapters/aeroscope/mod.rs), [Store](../src/consumer/store.rs)
+
+### Medium — Review credential-bearing URLs at output boundaries
+
+The earlier direct ASD token and Avionix key traces have been removed. Source configuration debug output also omits
+URLs and routes, and a tracing regression checks credential redaction. Two deliberate output paths still render
+configured URLs verbatim. The source listing prints `base_url`, and the storage listing prints cache URLs. A URL
+with user information or a secret query parameter can therefore appear in command output. Avionix also carries the
+API and user keys in an internal worker URL before writing the authentication lines to the TCP connection.
+Use redacted display values in listings and consider passing Avionix credentials as separate data.
+[Source listing](../src/sources/registry.rs), [Storage listing](../src/storage.rs), [Avionix setup](../src/sources/adapters/avionix/server.rs),
+[Avionix worker](../src/sources/adapters/avionix/actors.rs), [Redaction test](../src/engine/parse.rs)
 
 ## Verification and next coverage
 
-- `cargo test -p fetiche-engine --lib` passed all 125 default-feature library tests.
-- `cargo check -p fetiche-engine --no-default-features --lib` failed on ASD token imports, empty source dispatch enums,
-  and conversion type inference.
-- `cargo check -p fetiche-engine --all-features --lib` failed in optional OpenSky and SafeSky code. This also blocks
-  the all-features configuration requested by docs.rs. [Cargo metadata](../Cargo.toml)
+Ran `cargo test -p fetiche-engine --lib --tests -j 1` for each feature configuration.
 
-Prioritize a temporary-workspace smoke test that loads configuration, starts the engine, parses and submits a local
-file job, checks the outcome and output, and shuts down. Add scheduler tests for simultaneous work and keyed
-completion. Restore both feature configurations before requiring them in CI. Live sources and shutdown timing were
-reviewed from code and were outside these test runs.
+| Feature configuration | Unit tests passed | Integration tests passed |
+| --- | ---: | ---: |
+| Default | 174 | 4 |
+| `--no-default-features` | 166 | 4 |
+| `--all-features` | 181 | 4 |
+
+The test suite now exercises concurrent local-file jobs, scheduler slot refill, cancellation, and shared engine
+shutdown. The next useful tests would cover job IDs across restart, adapter configuration errors by provider, and
+Senhive delivery behavior with a failing conversion or a slow sink. Live source and broker behavior was reviewed
+from code. The local tests do not contact those services.
+[Lifecycle tests](../tests/lifecycle.rs), [Scheduler tests](../src/actors/scheduler.rs), [Pipeline tests](../src/pipeline.rs),
+[Engine feature matrix](../../.github/workflows/engine-features.yml)
