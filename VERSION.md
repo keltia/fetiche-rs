@@ -1,6 +1,6 @@
 ## VERSION INFORMATION
 
-This is release v0.50.99 (next version TBD)
+This is release v0.50, with Clickhouse support.
 
 It has many fundamental changes under the hood:
 
